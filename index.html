@@ -401,6 +401,10 @@ h2 .h2r{flex-wrap:wrap;justify-content:flex-end;row-gap:4px}
     <h2>Avisos por correo <small id="gmState2">automático</small></h2>
     <div class="panel settings" style="padding:14px">
       <p class="hint" style="margin:0">Conecta tu Gmail y cada vez que abras la app se agregan solos los gastos de los avisos de compra de <span id="gmBank">BancoEstado</span>. Se hace una sola vez, mejor desde un computador:</p>
+      <div id="gOauth" hidden style="display:grid;gap:8px">
+        <div class="row2"><button class="btn" type="button" id="gConnect">Conectar con Google</button><button class="btn ghost" type="button" id="gSync">Revisar correo</button></div>
+      </div>
+      <div id="gScript" style="display:grid;gap:10px">
       <ol class="hint" style="margin:0;padding-left:18px;display:grid;gap:4px">
         <li>Abre <a href="https://script.google.com/home/projects/create" target="_blank" rel="noopener">script.google.com</a> con la cuenta donde te llegan los avisos.</li>
         <li>Borra lo que aparece, pega el código (botón de abajo) y guarda.</li>
@@ -410,6 +414,7 @@ h2 .h2r{flex-wrap:wrap;justify-content:flex-end;row-gap:4px}
       </ol>
       <div class="row2"><button class="btn ghost" type="button" id="gmCopy">Copiar código del script</button><a class="btn ghost" href="gmail/Code.gs" target="_blank" rel="noopener" style="text-decoration:none">Ver código</a></div>
       <div class="row2"><input type="password" id="gmUrl" placeholder="https://script.google.com/macros/s/…" autocomplete="off" aria-label="Enlace del script de Gmail"><button class="btn ghost" type="button" id="gmSave">Guardar</button></div>
+      </div>
       <p class="hint" style="margin:0" id="gmState"></p>
     </div>
     </div>
@@ -1885,7 +1890,83 @@ renderSettings();
 
 // ---------- avisos de Gmail ----------
 let gmBusy = false;
+// ---------- Gmail con «Conectar con Google» (sin script) ----------
+// Se activa cuando la copia tiene un ID de cliente OAuth. El permiso es solo de lectura y el token vive 1 hora en este celular.
+const GOOGLE_CLIENT_ID = "793608068233-pt36b7bp5edvbj2kal2h8j9kcetldor4.apps.googleusercontent.com";
+const gOn = () => !!GOOGLE_CLIENT_ID;
+let gClient = null, gLibP = null;
+function gLoad(){
+  if (!gOn()) return Promise.reject();
+  return gLibP || (gLibP = loadScript("https://accounts.google.com/gsi/client").then(()=>{
+    gClient = google.accounts.oauth2.initTokenClient({client_id: GOOGLE_CLIENT_ID, scope: "https://www.googleapis.com/auth/gmail.readonly", callback: ()=>{}});
+  }));
+}
+const gToken = () => { const t = LS.get("gtok"); return t && t.exp > Date.now() + 60000 ? t.t : null; };
+function gAsk(first){ // debe llamarse desde un toque del usuario
+  return new Promise((ok, ko)=>{
+    if (!gClient) return ko({msg:"Cargando Google… toca de nuevo en un segundo."});
+    gClient.callback = r => { if (r && r.access_token){ LS.set("gtok", {t:r.access_token, exp: Date.now() + (r.expires_in||3600)*1000}); LS.set("gmailMode","oauth"); ok(r.access_token); } else ko({msg:"No se dio el permiso de Google."}); };
+    gClient.error_callback = e => ko({msg: e && e.type==="popup_closed" ? "Cerraste la ventana de Google antes de terminar." : "No pude abrir la ventana de Google. Revisa que el navegador permita ventanas emergentes."});
+    gClient.requestAccessToken({prompt: first ? "consent" : ""});
+  });
+}
+let gsLibP = null;
+function gsLib(){ // reutiliza el lector de avisos del script (gmail/Code.gs) dentro de la app
+  return gsLibP || (gsLibP = (async ()=>{
+    let src = await (await fetch("gmail/Code.gs",{cache:"no-cache"})).text();
+    src = src.replace(/^var BANCO = '[^']*';/m, `var BANCO = '${BANK()==="Banco de Chile" ? "Banco de Chile" : "BancoEstado"}';`);
+    let usd = 950; try{ const d = await (await fetch("https://mindicador.cl/api/dolar")).json(); usd = (d.serie && d.serie[0] && d.serie[0].valor) || usd; }catch(e){}
+    const fmtD = (d, tz) => new Intl.DateTimeFormat("en-CA",{timeZone: tz==="GMT" ? "UTC" : tz, year:"numeric", month:"2-digit", day:"2-digit"}).format(d);
+    const Utilities = {formatDate:(d, tz, f)=> f==="yyyy/MM/dd" ? fmtD(d,tz).replace(/-/g,"/") : fmtD(d,tz)};
+    const props = {getProperty:k=>localStorage.getItem("gastosc:gs-"+k), setProperty:(k,v)=>{ try{ localStorage.setItem("gastosc:gs-"+k, v); }catch(e){} }};
+    const PropertiesService = {getScriptProperties:()=>props};
+    const CacheService = {getScriptCache:()=>({get:()=>String(usd), put:()=>{}})};
+    return new Function("Utilities","PropertiesService","CacheService","UrlFetchApp","GmailApp", src + "\nreturn {parsear_:parsear_, dap_:dap_, BUSQUEDA:BUSQUEDA, BUSQUEDA_DAP:BUSQUEDA_DAP, BANCO:BANCO};")(Utilities, PropertiesService, CacheService, {}, {});
+  })().catch(e=>{ gsLibP = null; throw e; }));
+}
+const b64u = s => { try{ return new TextDecoder().decode(Uint8Array.from(atob(s.replace(/-/g,"+").replace(/_/g,"/")), c=>c.charCodeAt(0))); }catch(e){ return ""; } };
+function gText(part){
+  let plain = "", html = "";
+  (function walk(p){ if (!p) return; if (p.mimeType==="text/plain" && p.body && p.body.data) plain += b64u(p.body.data)+"\n"; else if (p.mimeType==="text/html" && p.body && p.body.data) html += b64u(p.body.data); (p.parts||[]).forEach(walk); })(part);
+  if (plain.trim()) return plain;
+  return html.replace(/<(style|script)[\s\S]*?<\/\1>/gi," ").replace(/<br\s*\/?>|<\/(p|div|tr|td|li|h\d)>/gi,"\n").replace(/<[^>]+>/g," ").replace(/&nbsp;/g," ").replace(/&amp;/g,"&").replace(/&#(\d+);/g,(m,n)=>String.fromCharCode(n)).replace(/&[a-z]+;/g," ");
+}
+async function readGmailOAuth(since){
+  const tok = gToken(); if (!tok) throw {auth:true};
+  const L = await gsLib();
+  const api = async path => {
+    const r = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/" + path, {headers:{Authorization:"Bearer " + tok}});
+    if (r.status===401){ localStorage.removeItem("gastosc:gtok"); throw {auth:true}; }
+    if (!r.ok) throw {msg:`Gmail respondió con un error (${r.status}). Intenta más tarde.`};
+    return r.json();
+  };
+  const list = async (q, max) => { let ids = [], pt = ""; do { const d = await api(`messages?maxResults=100&q=${encodeURIComponent(q)}${pt ? "&pageToken="+pt : ""}`); ids = ids.concat((d.messages||[]).map(m=>m.id)); pt = d.nextPageToken; } while (pt && ids.length < max); return ids.slice(0, max); };
+  const getMsgs = async ids => { const out = []; for (let i=0; i<ids.length; i+=8){ const part = await Promise.all(ids.slice(i,i+8).map(id=>api(`messages/${id}?format=full`).catch(e=>{ if (e && e.auth) throw e; return null; }))); out.push(...part.filter(Boolean)); } return out; };
+  const wrap = m => { const h = n => ((m.payload.headers||[]).find(x=>x.name.toLowerCase()===n)||{}).value || ""; const body = gText(m.payload); return {getSubject:()=>h("subject"), getPlainBody:()=>body, getId:()=>m.id, getDate:()=>new Date(Number(m.internalDate))}; };
+  let q = L.BUSQUEDA; if (since) q += " after:" + Math.floor((since - 2*86400000)/1000);
+  const out = [], ids = {};
+  for (const m of await getMsgs(await list(q, 1000))){ const it = L.parsear_(wrap(m)); if (it){ ids[it.id] = 1; out.push(it); } }
+  const cards = LS.get("gs-cards") || {};
+  out.forEach(x=>{ if (x.card && x.pay) cards[x.card] = x.pay; });
+  out.forEach(x=>{ if (x.card && !x.pay && cards[x.card]) x.pay = cards[x.card]; });
+  LS.set("gs-cards", cards);
+  if (L.BANCO==="BancoEstado" && Date.now() - (LS.get("gs-dapAt")||0) > 12*3600000){
+    for (const m of await getMsgs(await list(L.BUSQUEDA_DAP, 50))){ if (ids[m.id]) continue; const it = L.dap_(wrap(m)); if (it) out.push(it); }
+    LS.set("gs-dapAt", Date.now());
+  }
+  return out;
+}
 function renderGmail(){
+  const oauth = gOn(), conn = oauth && LS.get("gmailMode")==="oauth";
+  $("gOauth").hidden = !oauth; $("gScript").hidden = oauth;
+  if (oauth){
+    if (conn) gLoad().catch(()=>{});
+    const last = LS.get("gmailLast");
+    $("gConnect").textContent = conn ? "Desconectar" : "Conectar con Google"; $("gConnect").className = conn ? "btn ghost" : "btn"; $("gSync").hidden = !conn;
+    if (!$("gmState").dataset.busy) $("gmState").replaceChildren(conn ? el("span",{}, el("span",{class:"ok"},"Gmail conectado. "), last ? `Última revisión: ${new Date(last).toLocaleString("es-CL",{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"})}. ` : "", gToken() ? "" : "Toca «Revisar correo» para traer los gastos nuevos.") : "Toca «Conectar con Google», elige tu cuenta y acepta. La app solo lee los avisos de tu banco; nada sale de tu celular.");
+    $("gmState2").textContent = conn ? "conectado" : "automático";
+    return;
+  }
   const u = LS.get("gmailUrl"), last = LS.get("gmailLast");
   $("gmSave").textContent = u ? "Quitar" : "Guardar";
   $("gmUrl").value = ""; $("gmUrl").placeholder = u ? "Conectado" : "https://script.google.com/macros/s/…";
@@ -1900,6 +1981,20 @@ $("gmCopy").onclick = async ()=>{
   }catch(e){ $("gmCopy").textContent = "No pude copiar: usa «Ver código»"; }
   setTimeout(()=>{ $("gmCopy").textContent = "Copiar código del script"; }, 3000);
 };
+$("gConnect").onclick = async ()=>{
+  if (LS.get("gmailMode")==="oauth"){
+    if (!$("gConnect").dataset.armed){ $("gConnect").dataset.armed = "1"; $("gConnect").textContent = "¿Seguro? Toca de nuevo"; return; }
+    delete $("gConnect").dataset.armed; const t = gToken(); try{ if (t && window.google) google.accounts.oauth2.revoke(t, ()=>{}); }catch(e){}
+    ["gmailMode","gtok","gmailLast","gmailSince"].forEach(k=>localStorage.removeItem("gastosc:"+k)); renderGmail(); return;
+  }
+  if (!gClient){ $("gmState").textContent = "Cargando Google…"; try{ await gLoad(); }catch(e){ $("gmState").textContent = "No pude cargar el inicio de sesión de Google. Revisa tu conexión."; return; } $("gmState").textContent = "Listo, toca «Conectar con Google» otra vez."; return; }
+  try{ await gAsk(true); LS.set("gmailV", 5); LS.set("gmailSince", Date.now() - 365*86400000); localStorage.removeItem("gastosc:gmailLast"); renderGmail(); syncGmail(true); }
+  catch(e){ $("gmState").textContent = (e && e.msg) || "No se pudo conectar."; }
+};
+$("gSync").onclick = async ()=>{
+  if (!gToken()){ if (!gClient){ try{ await gLoad(); }catch(e){} $("gmState").textContent = "Toca «Revisar correo» de nuevo."; return; } try{ await gAsk(false); }catch(e){ $("gmState").textContent = (e && e.msg) || "No se pudo conectar."; return; } }
+  syncGmail(true);
+};
 $("gmSave").onclick = ()=>{
   if (LS.get("gmailUrl") && !$("gmUrl").value.trim()){ try{ ["gmailUrl","gmailLast","gmailSince"].forEach(k=>localStorage.removeItem("gastosc:"+k)); }catch(e){} renderGmail(); return; }
   const raw = $("gmUrl").value.replace(/[\u200B-\u200D\uFEFF]/g,"");
@@ -1911,7 +2006,9 @@ $("gmSave").onclick = ()=>{
   LS.set("gmailUrl", v); renderGmail(); syncGmail(true);
 };
 async function syncGmail(manual){
-  const u = LS.get("gmailUrl"); if (!u || gmBusy) return;
+  const oauth = gOn() && LS.get("gmailMode")==="oauth";
+  const u = oauth ? "oauth" : LS.get("gmailUrl"); if (!u || gmBusy) return;
+  if (oauth && !gToken()){ if (manual) renderGmail(); return; } // sin token vigente: se pide con un toque en «Revisar correo»
   if (/\/dev(?:[?#]|$)/.test(u.split("?")[0]+"?")){ if (manual) $("gmState").textContent = "El enlace guardado es el de prueba (/dev). Pega el de «Aplicación web» (termina en /exec) y toca Guardar."; return; }
   // Máximo una revisión automática cada 10 minutos, también si la anterior falló: cada lectura gasta del límite diario de Gmail.
   if (!manual && Date.now() - (LS.get("gmailLast")||0) < 10*60*1000) return;
@@ -1922,11 +2019,13 @@ async function syncGmail(manual){
     const rescan = LS.get("gmailV")!==5;
     if (rescan){ LS.set("gmailSince", Date.now() - 365*86400000); LS.set("gmailSeen", []); }
     const since = LS.get("gmailSince") || (Date.now() - 60*86400000);
+    let data;
+    if (oauth){ try{ data = {ok:true, items: await readGmailOAuth(since)}; }catch(e){ if (e && e.auth){ renderGmail(); throw {msg:"La conexión con Google venció. Toca «Revisar correo» para seguir."}; } throw e; } }
+    else {
     let res;
     try { res = await fetch(u + (u.includes("?")?"&":"?") + "since=" + since, {redirect:"follow"}); }
     catch(ne){ throw {msg:"No pude conectarme con el script. Si en el script aparece «Servicio solicitado demasiadas veces en un mismo día: gmail», es el límite diario de Google: espera hasta mañana y se arregla solo. Si no, revisa dos cosas en script.google.com → Implementar → Gestionar implementaciones: 1) que el enlace guardado aquí sea el de la implementación «Activa» (si archivaste la anterior o creaste una nueva, el enlace cambió: toca Quitar, copia el de la activa y pégalo); 2) que «Quién tiene acceso» diga Cualquier usuario."}; }
     const body = await res.text();
-    let data;
     try { data = JSON.parse(body); }
     catch(pe){
       if (/accounts\.google|ServiceLogin|Iniciar sesi|Sign in/i.test(body)) throw {msg:"Google pide iniciar sesión para abrir el script: cambia el acceso a «Cualquier usuario» en Implementar → Gestionar implementaciones."};
@@ -1934,6 +2033,7 @@ async function syncGmail(manual){
       throw {msg:"El script respondió con un error: " + (em ? em[0].replace(/\s+/g," ").trim() : `código ${res.status}`) + ". Mándale una captura a Claude."};
     }
     if (data.error){ throw {msg:"El script tiene una versión antigua. Pega el código nuevo, toca Implementar → Gestionar implementaciones → lápiz → Versión: Nueva versión → Implementar."}; }
+    }
     const seen = new Set(LS.get("gmailSeen")||[]), trasp = new Set(LS.get("gmailTrasp")||[]);
     const all = (data.items||[]).filter(x=>x && x.id);
     // si un aviso que antes llegó como traspaso ahora llega como gasto (p. ej. plata a Copec Pay para bencina), se vuelve a considerar
@@ -1993,7 +2093,7 @@ async function syncGmail(manual){
     if (manual) $("gmState").textContent = msg ? `Listo: ${msg}.` : "Revisado: no hay compras nuevas.";
     if (manual) setTimeout(renderGmail, 4000); else renderGmail();
   }catch(e){
-    if (manual) $("gmState").textContent = (e && e.msg) || "No pude leer tu correo. Revisa que el script esté implementado con acceso «Cualquier usuario».";
+    if (manual) $("gmState").textContent = (e && e.msg) || (oauth ? "No pude leer tu correo. Revisa tu conexión e intenta de nuevo." : "No pude leer tu correo. Revisa que el script esté implementado con acceso «Cualquier usuario».");
   } finally { gmBusy = false; }
 }
 renderGmail();

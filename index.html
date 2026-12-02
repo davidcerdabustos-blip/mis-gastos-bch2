@@ -1902,6 +1902,27 @@ function gLoad(){
   }));
 }
 const gToken = () => { const t = LS.get("gtok"); return t && t.exp > Date.now() + 60000 ? t.t : null; };
+// Inicio de sesión por redirección: sirve también en iPhone con la app instalada, donde las ventanas emergentes fallan.
+const gRedirectUri = () => location.origin + location.pathname.replace(/index\.html$/, "");
+function gGo(first){
+  const st = uid(); LS.set("gstate", st);
+  const q = new URLSearchParams({client_id: GOOGLE_CLIENT_ID, redirect_uri: gRedirectUri(), response_type: "token", scope: "https://www.googleapis.com/auth/gmail.readonly", state: st, include_granted_scopes: "true", prompt: first ? "consent" : "select_account"});
+  location.assign("https://accounts.google.com/o/oauth2/v2/auth?" + q);
+}
+function gBack(){ // vuelve de Google con #access_token=…
+  if (!gOn() || !/access_token=|error=/.test(location.hash)) return false;
+  const h = new URLSearchParams(location.hash.slice(1)); history.replaceState(null, "", location.pathname + location.search);
+  if (h.get("state") !== LS.get("gstate")) return false;
+  localStorage.removeItem("gastosc:gstate");
+  if (h.get("access_token")){
+    const first = LS.get("gmailMode")!=="oauth";
+    LS.set("gtok", {t: h.get("access_token"), exp: Date.now() + (Number(h.get("expires_in"))||3600)*1000}); LS.set("gmailMode","oauth");
+    if (first){ LS.set("gmailV", 5); LS.set("gmailSince", Date.now() - 365*86400000); localStorage.removeItem("gastosc:gmailLast"); }
+    return true;
+  }
+  setTimeout(()=>{ try{ show("pres"); $("gmState").textContent = "No se dio el permiso de Google. Toca «Conectar con Google» para intentarlo de nuevo."; }catch(e){} }, 300);
+  return false;
+}
 function gAsk(first){ // debe llamarse desde un toque del usuario
   return new Promise((ok, ko)=>{
     if (!gClient) return ko({msg:"Cargando Google… toca de nuevo en un segundo."});
@@ -1960,7 +1981,6 @@ function renderGmail(){
   const oauth = gOn(), conn = oauth && LS.get("gmailMode")==="oauth";
   $("gOauth").hidden = !oauth; $("gScript").hidden = oauth;
   if (oauth){
-    if (conn) gLoad().catch(()=>{});
     const last = LS.get("gmailLast");
     $("gConnect").textContent = conn ? "Desconectar" : "Conectar con Google"; $("gConnect").className = conn ? "btn ghost" : "btn"; $("gSync").hidden = !conn;
     if (!$("gmState").dataset.busy) $("gmState").replaceChildren(conn ? el("span",{}, el("span",{class:"ok"},"Gmail conectado. "), last ? `Última revisión: ${new Date(last).toLocaleString("es-CL",{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"})}. ` : "", gToken() ? "" : "Toca «Revisar correo» para traer los gastos nuevos.") : "Toca «Conectar con Google», elige tu cuenta y acepta. La app solo lee los avisos de tu banco; nada sale de tu celular.");
@@ -1984,15 +2004,13 @@ $("gmCopy").onclick = async ()=>{
 $("gConnect").onclick = async ()=>{
   if (LS.get("gmailMode")==="oauth"){
     if (!$("gConnect").dataset.armed){ $("gConnect").dataset.armed = "1"; $("gConnect").textContent = "¿Seguro? Toca de nuevo"; return; }
-    delete $("gConnect").dataset.armed; const t = gToken(); try{ if (t && window.google) google.accounts.oauth2.revoke(t, ()=>{}); }catch(e){}
+    delete $("gConnect").dataset.armed; const t = gToken(); if (t) fetch("https://oauth2.googleapis.com/revoke?token=" + encodeURIComponent(t), {method:"POST"}).catch(()=>{});
     ["gmailMode","gtok","gmailLast","gmailSince"].forEach(k=>localStorage.removeItem("gastosc:"+k)); renderGmail(); return;
   }
-  if (!gClient){ $("gmState").textContent = "Cargando Google…"; try{ await gLoad(); }catch(e){ $("gmState").textContent = "No pude cargar el inicio de sesión de Google. Revisa tu conexión."; return; } $("gmState").textContent = "Listo, toca «Conectar con Google» otra vez."; return; }
-  try{ await gAsk(true); LS.set("gmailV", 5); LS.set("gmailSince", Date.now() - 365*86400000); localStorage.removeItem("gastosc:gmailLast"); renderGmail(); syncGmail(true); }
-  catch(e){ $("gmState").textContent = (e && e.msg) || "No se pudo conectar."; }
+  $("gmState").textContent = "Abriendo Google…"; gGo(true);
 };
 $("gSync").onclick = async ()=>{
-  if (!gToken()){ if (!gClient){ try{ await gLoad(); }catch(e){} $("gmState").textContent = "Toca «Revisar correo» de nuevo."; return; } try{ await gAsk(false); }catch(e){ $("gmState").textContent = (e && e.msg) || "No se pudo conectar."; return; } }
+  if (!gToken()){ $("gmState").textContent = "Abriendo Google…"; gGo(false); return; }
   syncGmail(true);
 };
 $("gmSave").onclick = ()=>{
@@ -2098,7 +2116,7 @@ async function syncGmail(manual){
 }
 renderGmail();
 document.addEventListener("visibilitychange",()=>{ if (document.visibilityState==="visible"){ if (applyFixed() | applyDebts()) render(); syncGmail(false); } });
-setTimeout(()=>syncGmail(false), 800);
+if (gBack()){ setTimeout(()=>{ try{ show("pres"); }catch(e){} syncGmail(true); }, 600); } else setTimeout(()=>syncGmail(false), 800);
 
 // ---------- inicio ----------
 if (LS.get("dapV")!==2){ wealth.inv = wealth.inv.filter(d=>!d.gid && !d.rolled); LS.set("dapV", 2); LS.set("gmailLast", 0); }

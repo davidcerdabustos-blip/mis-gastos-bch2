@@ -400,7 +400,7 @@ h2 .h2r{flex-wrap:wrap;justify-content:flex-end;row-gap:4px}
     <div id="gmBox">
     <h2>Avisos por correo <small id="gmState2">automático</small></h2>
     <div class="panel settings" style="padding:14px">
-      <p class="hint" style="margin:0">Conecta tu Gmail y cada vez que abras la app se agregan solos los gastos de los avisos de compra de BancoEstado. Se hace una sola vez, mejor desde un computador:</p>
+      <p class="hint" style="margin:0">Conecta tu Gmail y cada vez que abras la app se agregan solos los gastos de los avisos de compra de <span id="gmBank">BancoEstado</span>. Se hace una sola vez, mejor desde un computador:</p>
       <ol class="hint" style="margin:0;padding-left:18px;display:grid;gap:4px">
         <li>Abre <a href="https://script.google.com/home/projects/create" target="_blank" rel="noopener">script.google.com</a> con la cuenta donde te llegan los avisos.</li>
         <li>Borra lo que aparece, pega el código (botón de abajo) y guarda.</li>
@@ -533,7 +533,8 @@ function applyBank(){
   PAYS.forEach(p=>{ if (p.id==="credito") p.name = "Crédito "+BANK(); if (p.id==="debito") p.name = "Débito "+BANK(); });
   if ($("impBankLbl")) $("impBankLbl").textContent = BANK()==="Otro" ? "" : BANK();
   if ($("impBankTx")) $("impBankTx").textContent = "Excel, CSV o PDF descargado desde "+BANK();
-  if ($("gmBox")) $("gmBox").hidden = BANK()!=="BancoEstado"; // los avisos por correo solo se leen de BancoEstado
+  if ($("gmBox")) $("gmBox").hidden = !["BancoEstado","Banco de Chile"].includes(BANK()); // avisos por correo: solo estos bancos
+  if ($("gmBank")) $("gmBank").textContent = BANK();
 }
 const payName = id => (PAYS.find(p=>p.id===id)||{short:""}).short;
 const clp = new Intl.NumberFormat("es-CL",{style:"currency",currency:"CLP",maximumFractionDigits:0});
@@ -1893,7 +1894,7 @@ function renderGmail(){
 }
 $("gmCopy").onclick = async ()=>{
   try{
-    const code = await (await fetch("gmail/Code.gs",{cache:"no-cache"})).text();
+    const code = (await (await fetch("gmail/Code.gs",{cache:"no-cache"})).text()).replace(/^var BANCO = '[^']*';/m, `var BANCO = '${BANK()==="Banco de Chile" ? "Banco de Chile" : "BancoEstado"}';`);
     await navigator.clipboard.writeText(code);
     $("gmCopy").textContent = "Código copiado ✓";
   }catch(e){ $("gmCopy").textContent = "No pude copiar: usa «Ver código»"; }

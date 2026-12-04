@@ -531,6 +531,13 @@ body{background-color:var(--bg);background-image:url("data:image/svg+xml,%3Csvg 
       <details id="impPaste"><summary>O pega el texto de la cartola</summary><textarea id="impText" placeholder="Copia los movimientos desde la web del banco y pégalos aquí"></textarea><button class="btn ghost" id="impTextGo" type="button">Clasificar este texto</button></details>
       <p class="hint" style="margin:0">Descarga los movimientos de tu cuenta en Excel, o el estado de cuenta de tu tarjeta en PDF, desde la web o app de tu banco. Solo importo los gastos: los abonos, sueldos y pagos a la tarjeta quedan fuera.</p>
     </div>
+    <form id="impPw" hidden style="display:grid;gap:10px" novalidate>
+      <div class="field"><label for="impPwIn" id="impPwLb">Esta cartola tiene clave</label>
+        <input id="impPwIn" type="password" autocomplete="off" inputmode="text" placeholder="Clave del PDF" style="border:1px solid var(--line);background:var(--surface);color:var(--fg);border-radius:12px;padding:12px;font:inherit"></div>
+      <label style="display:flex;gap:8px;align-items:center;font-size:.92rem"><input type="checkbox" id="impPwSave" checked> Recordar la clave en este celular</label>
+      <p class="hint" style="margin:0">Es la clave que el banco usa para sus PDF; casi siempre es tu RUT o parte de él (sin puntos ni guion). Revisa el correo del banco si no la recuerdas.</p>
+      <div class="actions" style="margin:0"><button type="button" class="btn ghost" id="impPwNo">No tengo la clave</button><button type="submit" class="btn">Abrir</button></div>
+    </form>
     <div class="impstatus" id="impStatus" hidden><span class="spin"></span><span id="impStatusTx">Leyendo…</span></div>
     <div id="impStep2" hidden style="display:grid;gap:10px">
       <div class="impsum" id="impSum"></div>
@@ -1312,7 +1319,16 @@ async function extractText(file){
   if (name.endsWith(".pdf") || file.type==="application/pdf"){
     await loadScript(PDF_URL);
     const pdfjs = window.pdfjsLib; pdfjs.GlobalWorkerOptions.workerSrc = PDFW_URL;
-    const doc = await pdfjs.getDocument({data:new Uint8Array(buf), isEvalSupported:false}).promise;
+    const task = pdfjs.getDocument({data:new Uint8Array(buf), isEvalSupported:false});
+    // cartolas con clave: se prueba la clave guardada y, si no sirve, se le pide a la persona
+    let tried = false, typed = null, pwReject; const pwFail = new Promise((_,rej)=>{ pwReject = rej; });
+    task.onPassword = (give, reason) => {
+      const saved = LS.get("pdfpw");
+      if (!tried && saved && reason === 1){ tried = true; give(saved); return; }
+      askPdfPassword(reason === 2 || tried).then(pw=>{ tried = true; typed = pw; give(pw.value); }, err=>{ task.destroy(); pwReject(err); });
+    };
+    const doc = await Promise.race([task.promise, pwFail]);
+    if (typed){ if (typed.save) LS.set("pdfpw", typed.value); else localStorage.removeItem("gastosc:pdfpw"); }
     const out = [];
     for (let i=1;i<=doc.numPages;i++){
       const tc = await (await doc.getPage(i)).getTextContent();
@@ -1469,6 +1485,19 @@ ${parts[i]}
 }
 
 let impPay = "debito", impRows = [], impBusy = false;
+let pwPending = null;
+function askPdfPassword(wrong){
+  return new Promise((resolve, reject)=>{
+    const st = $("impStatus").hidden;
+    $("impStatus").hidden = true; $("impPw").hidden = false;
+    $("impPwLb").textContent = wrong ? "Esa clave no abrió la cartola. Prueba otra vez" : "Esta cartola tiene clave";
+    $("impPwIn").value = ""; setTimeout(()=>$("impPwIn").focus(), 50);
+    const done = (ok, v)=>{ pwPending = null; $("impPw").hidden = true; $("impStatus").hidden = st; ok ? resolve(v) : reject({user:"No abrí la cartola porque falta su clave. También puedes subir el Excel de movimientos."}); };
+    pwPending = ()=>done(false);
+    $("impPw").onsubmit = e=>{ e.preventDefault(); const v = $("impPwIn").value.trim(); if (!v){ $("impPwIn").focus(); return; } done(true, {value:v, save:$("impPwSave").checked}); };
+    $("impPwNo").onclick = ()=>done(false);
+  });
+}
 function status(t){ $("impStatus").hidden = !t; $("impStatusTx").textContent = t||""; }
 function openImport(){
   impRows = []; impBusy = false;
@@ -1481,7 +1510,7 @@ function openImport(){
   $("impFile").value = ""; $("impText").value = ""; $("impList").replaceChildren();
   $("impScrim").hidden = false;
 }
-function closeImport(){ if (impBusy) return; $("impScrim").hidden = true; }
+function closeImport(){ if (pwPending){ pwPending(); return; } if (impBusy) return; $("impScrim").hidden = true; }
 $("fab").onclick = openImport; $("impCard").onclick = openImport;
 $("impCancel").onclick = closeImport;
 $("impScrim").addEventListener("click",e=>{ if (e.target===$("impScrim")) closeImport(); });
@@ -1549,7 +1578,7 @@ async function runImport(getText){
     $("impErr").textContent = (e && e.user) || "No pude leer ese archivo. Prueba con el Excel de movimientos o pega el texto.";
   } finally { impBusy = false; }
 }
-$("impFile").addEventListener("change",e=>{ const f = e.target.files && e.target.files[0]; if (f) runImport(()=>extractText(f)); });
+$("impFile").addEventListener("change",e=>{ const f = e.target.files && e.target.files[0]; e.target.value = ""; if (f) runImport(()=>extractText(f)); });
 $("impTextGo").onclick = ()=>{ const t = $("impText").value; runImport(async()=>t); };
 
 function renderImport(note){

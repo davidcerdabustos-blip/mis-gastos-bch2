@@ -1,4 +1,4 @@
-const CACHE = "mis-gastos-c-v58";
+const CACHE = "mis-gastos-c-v57";
 const CORE = ["./", "index.html", "manifest.webmanifest", "icons/icon-192.png", "icons/icon-512.png", "icons/apple-touch-icon.png"];
 const LAZY = ["vendor/xlsx.full.min.js", "vendor/pdf.min.js", "vendor/pdf.worker.min.js"];
 self.addEventListener("install", e => {

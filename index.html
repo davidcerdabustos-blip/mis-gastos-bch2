@@ -527,9 +527,9 @@ body{background-color:var(--bg);background-image:url("data:image/svg+xml,%3Csvg 
     <h3 id="impTitle">Subir cartola</h3>
     <div id="impStep1" style="display:grid;gap:14px">
       <div class="field"><label>¿De qué cuenta es?</label><div class="chips" id="impPays"></div></div>
-      <label class="drop" for="impFile"><b>Elegir archivo</b><span id="impBankTx">Excel, CSV o PDF del banco, o una foto o captura de pantalla</span><input class="vh" type="file" id="impFile" accept=".xls,.xlsx,.csv,.pdf,.txt,.jpg,.jpeg,.png,.webp,.heic,image/*,application/pdf,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv"></label>
+      <label class="drop" for="impFile"><b>Elegir archivo</b><span id="impBankTx">Excel, CSV o PDF descargado desde tu banco</span><input class="vh" type="file" id="impFile" accept=".xls,.xlsx,.csv,.pdf,.txt,application/pdf,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv"></label>
       <details id="impPaste"><summary>O pega el texto de la cartola</summary><textarea id="impText" placeholder="Copia los movimientos desde la web del banco y pégalos aquí"></textarea><button class="btn ghost" id="impTextGo" type="button">Clasificar este texto</button></details>
-      <p class="hint" style="margin:0">Descarga los movimientos de tu cuenta en Excel, o el estado de cuenta de tu tarjeta en PDF, desde la web o app de tu banco. También puedes subir una foto o captura de pantalla de tus movimientos. Solo importo los gastos: los abonos, sueldos y pagos a la tarjeta quedan fuera.</p>
+      <p class="hint" style="margin:0">Descarga los movimientos de tu cuenta en Excel, o el estado de cuenta de tu tarjeta en PDF, desde la web o app de tu banco. Solo importo los gastos: los abonos, sueldos y pagos a la tarjeta quedan fuera.</p>
     </div>
     <form id="impPw" hidden style="display:grid;gap:10px" novalidate>
       <div class="field"><label for="impPwIn" id="impPwLb">Esta cartola tiene clave</label>
@@ -1338,7 +1338,6 @@ async function extractText(file){
     }
     return out.join("\n");
   }
-  if (/^image\//.test(file.type) || /\.(jpe?g|png|webp|heic|heif|gif|bmp)$/.test(name)) return imageText(file);
   if (/\.(xlsx|xls|ods)$/.test(name) || /sheet|excel/.test(file.type)){
     await loadScript(XLSX_URL);
     const wb = XLSX.read(buf, {type:"array", cellDates:true});
@@ -1347,74 +1346,6 @@ async function extractText(file){
   let txt = new TextDecoder("utf-8").decode(buf);
   if (txt.includes("\uFFFD")) txt = new TextDecoder("windows-1252").decode(buf);
   return txt;
-}
-
-// ---------- fotos y capturas de la cartola ----------
-// Con clave de IA se le pide a la IA que lea la imagen; sin clave (o si falla) se lee en el celular con reconocimiento de texto.
-async function shrinkImage(file, max){
-  const bmp = await createImageBitmap(file).catch(()=>new Promise((ok,ko)=>{ const im = new Image(); im.onload = ()=>ok(im); im.onerror = ko; im.src = URL.createObjectURL(file); }));
-  const w = bmp.width, h = bmp.height, k = Math.min(1, max/Math.max(w,h)), up = Math.max(w,h) < 1200 ? 2 : 1;
-  const c = document.createElement("canvas"); c.width = Math.round(w*k*up); c.height = Math.round(h*k*up);
-  const g = c.getContext("2d"); g.fillStyle = "#fff"; g.fillRect(0,0,c.width,c.height); g.drawImage(bmp, 0, 0, c.width, c.height);
-  return c;
-}
-async function imageText(file){
-  let canvas;
-  try { canvas = await shrinkImage(file, 2200); }
-  catch(e){ throw {user:"No pude abrir esa imagen. Prueba con una captura de pantalla en JPG o PNG."}; }
-  const key = LS.get("apikey");
-  if (key && navigator.onLine !== false){
-    try {
-      status(`Leyendo la imagen con ${provName(key)}…`);
-      const data = canvas.toDataURL("image/jpeg", 0.85).split(",")[1];
-      const ask = `Esta imagen es una cartola o lista de movimientos de un banco chileno. Fecha de hoy: ${todayISO()}.
-Transcribe TODOS los movimientos que se vean, sin inventar ninguno. Para cada uno da la fecha (AAAA-MM-DD; si no trae año, dedúcelo sin usar fechas futuras), el detalle tal como aparece, y el monto en pesos (entero) en "cargo" si es un gasto o cargo, o en "abono" si es un ingreso o abono.
-Responde solo con un arreglo JSON, por ejemplo: [{"fecha":"2026-11-03","detalle":"COMPRA LIDER","cargo":32990,"abono":0}].`;
-      const res = provider(key)==="gemini"
-        ? await callGemini(key, [{inline_data:{mime_type:"image/jpeg", data}}, {text:ask}])
-        : await callClaude(key, [{type:"image", source:{type:"base64", media_type:"image/jpeg", data}}, {type:"text", text:ask}]);
-      if (Array.isArray(res) && res.length){
-        const cl = v => String(v==null?"":v).replace(/;/g,",");
-        return "Fecha;Detalle;Cargo;Abono\n" + res.map(r=>[cl(r.fecha), cl(r.detalle), Math.abs(parseCLP(r.cargo))||"", Math.abs(parseCLP(r.abono))||""].join(";")).join("\n");
-      }
-    } catch(e){}
-  }
-  status("Leyendo la imagen en tu celular (la primera vez tarda un poco)…");
-  await loadScript(TESS_URL);
-  const worker = await Tesseract.createWorker("spa", 1, {workerPath:"vendor/tesseract/worker.min.js", corePath:"vendor/tesseract/", langPath:"vendor/tesseract/", gzip:true, cacheMethod:"none"});
-  try {
-    const {data} = await worker.recognize(canvas);
-    // se arma cada línea dejando dos espacios donde hay un hueco grande (separa las columnas)
-    const out = (data.lines||[]).map(l=>{
-      const ws = (l.words||[]).filter(w=>w.text && w.text.trim());
-      if (!ws.length) return l.text||"";
-      const hgt = Math.max(8, ...ws.map(w=>w.bbox.y1-w.bbox.y0));
-      return ws.map((w,i)=> (i && w.bbox.x0 - ws[i-1].bbox.x1 > hgt*0.9 ? "  " : (i ? " " : "")) + w.text.trim()).join("");
-    });
-    return joinWrapped(out, (data.lines||[]).map(l=>(l.bbox.y0+l.bbox.y1)/2));
-  } finally { worker.terminate(); }
-}
-const TESS_URL = "vendor/tesseract/tesseract.min.js";
-// en las apps del banco el detalle largo se corta en dos líneas: esa línea suelta (sin fecha ni monto) se une al movimiento más cercano
-function joinWrapped(lines, ys){
-  const hasDate = l => DATE_RE.test(l) || ISO_RE.test(l);
-  const loose = lines.map(l=>!hasDate(l) && !/\d/.test(l) && !/fecha|descrip|detalle|cargo|abono|monto|saldo|movimientos/i.test(l) && l.trim().length>1);
-  const pre = lines.map(()=>[]), post = lines.map(()=>[]);
-  lines.forEach((l,i)=>{
-    if (!loose[i]) return;
-    let best = -1;
-    [i-1, i+1].forEach(j=>{ if (j>=0 && j<lines.length && hasDate(lines[j]) && (best<0 || Math.abs(ys[j]-ys[i]) < Math.abs(ys[best]-ys[i]))) best = j; });
-    if (best<0){ loose[i] = false; return; }
-    (best > i ? pre : post)[best].push(l.trim());
-  });
-  return lines.map((l,i)=>{
-    if (loose[i]) return null;
-    if (!pre[i].length && !post[i].length) return l;
-    const m = l.match(DATE_RE) || l.match(ISO_RE); const at = m.index + m[0].length;
-    const cells = l.slice(at).trim().split(/\s{2,}/);
-    cells[0] = [...pre[i], cells[0], ...post[i]].join(" ");
-    return l.slice(0, at) + "  " + cells.join("  ");
-  }).filter(l=>l!=null).join("\n");
 }
 
 function parseCLP(s){
@@ -1495,7 +1426,7 @@ const cleanKey = v => String(v||"").replace(/[\s\u200B-\u200D\uFEFF"'`<>]/g,"").
 const provider = key => { key = cleanKey(key); return /^sk-ant-/.test(key) ? "claude" : key.length>=20 ? "gemini" : null; };
 const provName = key => provider(key)==="gemini" ? "Gemini" : "Claude";
 async function callGemini(key, prompt){
-  const body = JSON.stringify({contents:[{role:"user", parts:Array.isArray(prompt) ? prompt : [{text:prompt}]}], generationConfig:{responseMimeType:"application/json", temperature:0}});
+  const body = JSON.stringify({contents:[{role:"user", parts:[{text:prompt}]}], generationConfig:{responseMimeType:"application/json", temperature:0}});
   let res;
   for (const model of ["gemini-flash-latest","gemini-2.5-flash"]){
     res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(key)}`, {method:"POST", headers:{"content-type":"application/json"}, body});

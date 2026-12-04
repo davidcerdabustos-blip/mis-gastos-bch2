@@ -2,6 +2,7 @@
 <html lang="es">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://accounts.google.com/gsi/client; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://accounts.google.com/gsi/style; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https://*.googleusercontent.com https://*.gstatic.com; connect-src 'self' https://gmail.googleapis.com https://oauth2.googleapis.com https://accounts.google.com https://api.anthropic.com https://generativelanguage.googleapis.com https://mindicador.cl https://script.google.com https://script.googleusercontent.com; frame-src https://accounts.google.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Mis Gastos</title>
 <meta name="description" content="Control de gastos y presupuesto mensual en pesos chilenos.">
@@ -1131,7 +1132,7 @@ $("pinBtn").onclick = async ()=>{
 };
 $("lockForm").onsubmit = async e=>{
   e.preventDefault(); const p = LS.get("pin"); if (!p) { $("lock").hidden = true; return; }
-  if (await pinHash($("lockPin").value, p.salt) === p.h){ $("lock").hidden = true; $("lockPin").value = ""; $("lockMsg").textContent = ""; sessionStorage.setItem("gastosOpen","1"); }
+  if (await pinHash($("lockPin").value, p.salt) === p.h){ $("lock").hidden = true; $("lockPin").value = ""; $("lockMsg").textContent = ""; sessionStorage.setItem("gastosOpen","1"); if (importAfterUnlock){ const f = importAfterUnlock; importAfterUnlock = null; f(); } }
   else { $("lockMsg").textContent = "Contraseña incorrecta."; $("lockPin").select(); }
 };
 $("income").addEventListener("input",e=>{ config.income = digits(e.target.value); e.target.value = dotted(config.income); renderTotals(); render(); queueConfigSave(); });
@@ -1339,9 +1340,15 @@ async function extractText(file){
     return out.join("\n");
   }
   if (/\.(xlsx|xls|ods)$/.test(name) || /sheet|excel/.test(file.type)){
-    await loadScript(XLSX_URL);
-    const wb = XLSX.read(buf, {type:"array", cellDates:true});
-    return wb.SheetNames.map(n=>XLSX.utils.sheet_to_csv(wb.Sheets[n], {FS:";", blankrows:false, dateNF:"dd/mm/yyyy"})).join("\n");
+    // se lee en un proceso aparte (vendor/xlsx-worker.js) y se corta si tarda más de 30 segundos
+    return await new Promise((ok, ko)=>{
+      const w = new Worker("vendor/xlsx-worker.js");
+      const fail = ()=>{ w.terminate(); ko({user:"No pude leer ese Excel. Prueba descargarlo de nuevo desde el banco o súbelo en PDF."}); };
+      const t = setTimeout(fail, 30000);
+      w.onmessage = e=>{ clearTimeout(t); w.terminate(); e.data && e.data.ok ? ok(e.data.text) : fail(); };
+      w.onerror = ()=>{ clearTimeout(t); fail(); };
+      w.postMessage(buf, [buf]);
+    });
   }
   let txt = new TextDecoder("utf-8").decode(buf);
   if (txt.includes("\uFFFD")) txt = new TextDecoder("windows-1252").decode(buf);
@@ -1973,7 +1980,7 @@ function gLoad(){
     gClient = google.accounts.oauth2.initTokenClient({client_id: GOOGLE_CLIENT_ID, scope: "https://www.googleapis.com/auth/gmail.readonly", callback: ()=>{}});
   }));
 }
-const gToken = () => { const t = LS.get("gtok"); return t && t.exp > Date.now() + 60000 ? t.t : null; };
+const gToken = () => { const t = LS.get("gtok"); if (t && t.exp > Date.now() + 60000) return t.t; if (t){ try{ localStorage.removeItem("gastosc:gtok"); }catch(e){} } return null; }; // el permiso vencido se borra
 // Inicio de sesión por redirección: sirve también en iPhone con la app instalada, donde las ventanas emergentes fallan.
 const gRedirectUri = () => location.origin + location.pathname.replace(/index\.html$/, "");
 function gGo(first){
@@ -2193,36 +2200,56 @@ if (gBack()){ setTimeout(()=>{ try{ show("pres"); }catch(e){} syncGmail(true); }
 // ---------- inicio ----------
 if (LS.get("dapV")!==2){ wealth.inv = wealth.inv.filter(d=>!d.gid && !d.rolled); LS.set("dapV", 2); LS.set("gmailLast", 0); }
 pruneDaps(); saveWealth();
-// Importación por enlace (#importar=...): los datos van en el enlace, no en el repositorio, y nunca salen del celular
+// Importación por enlace (#importar=...): los datos van en el enlace, no en el repositorio, y nunca salen del celular.
+// Antes de agregar nada se muestra qué trae el enlace y se pide confirmación (y la contraseña, si hay una).
 function importFrom(str){
   const t = String(str||"").trim(), m = t.match(/importar=([^&\s]+)/) || (/^[A-Za-z0-9_-]{20,}={0,2}$/.test(t) ? [t, t] : null); if (!m) return false;
+  let d;
+  try{ d = JSON.parse(decodeURIComponent(escape(atob(decodeURIComponent(m[1]).replace(/-/g,"+").replace(/_/g,"/")))), (k,v)=>/^(__proto__|constructor|prototype)$/.test(k) ? undefined : v); if (!d || typeof d!=="object") throw 0; }
+  catch(e){ setTimeout(()=>setSync("No pude leer ese enlace de importación."), 300); return true; }
+  const lst = [];
+  (Array.isArray(d.debts)?d.debts:[]).forEach(x=>{ if (!x || typeof x.name!=="string") return; const ex = wealth.debts.find(y=>(y.name||"").toLowerCase()===x.name.toLowerCase()); if (!ex) lst.push("Deuda nueva: "+x.name); else if (x.update) lst.push("Actualizar deuda: "+x.name); });
+  (Array.isArray(d.fixed)?d.fixed:[]).forEach(x=>{ if (!x || typeof x.name!=="string" || !x.amount || (config.fixed||[]).some(y=>y.name.toLowerCase()===x.name.toLowerCase())) return; lst.push("Pago fijo: "+x.name+" ($"+dotted(Math.round(Number(x.amount)||0))+")"); });
+  if (d.cardStmt && d.cardStmt.date){ const cur = LS.get("cardStmt"); if (!cur || cur.date < d.cardStmt.date) lst.push("Estado de cuenta de la tarjeta del "+String(d.cardStmt.date).slice(0,10)); }
+  if (!lst.length){ setTimeout(()=>{ setSync("Esos datos ya estaban en la app."); setTimeout(()=>setSync(""),10000); }, 300); return true; }
+  const ask = ()=>{
+    const close = ()=>sc.remove();
+    const yes = el("button",{class:"btn",type:"button"},"Agregar"), no = el("button",{class:"btn ghost",type:"button"},"No, gracias");
+    const sc = el("div",{class:"scrim"}, el("div",{class:"sheet",role:"dialog","aria-modal":"true","aria-labelledby":"impQTitle"},
+      el("div",{class:"grab"}), el("h3",{id:"impQTitle"},"¿Agregar estos datos?"),
+      el("p",{class:"hint",style:"margin:0"},"Abriste un enlace de importación. Agrégalo solo si tú lo pediste o confías en quien te lo mandó."),
+      el("ul",{style:"margin:0;padding-left:20px;display:grid;gap:4px"}, ...lst.map(x=>el("li",{},x))),
+      el("div",{class:"actions"}, no, yes)));
+    no.onclick = close; sc.addEventListener("click",e=>{ if (e.target===sc) close(); });
+    yes.onclick = ()=>{ close(); applyImport(d); };
+    document.body.append(sc); yes.focus();
+  };
+  if (!$("lock").hidden) importAfterUnlock = ask; else ask();
+  return true;
+}
+let importAfterUnlock = null;
+function applyImport(d){
   try{
-    const d = JSON.parse(decodeURIComponent(escape(atob(decodeURIComponent(m[1]).replace(/-/g,"+").replace(/_/g,"/")))));
     const done = [];
-    (d.debts||[]).forEach(x=>{
-      if (!x || !x.name) return;
+    (Array.isArray(d.debts)?d.debts:[]).forEach(x=>{
+      if (!x || typeof x.name!=="string") return;
       const ex = wealth.debts.find(y=>(y.name||"").toLowerCase()===x.name.toLowerCase());
       if (ex && x.update){ const {update, id, ...rest} = x; Object.assign(ex, rest); done.push(x.name+" (actualizado)"); return; }
       if (ex) return;
       wealth.debts.push(fixDebtType(Object.assign({id:uid()}, x))); done.push(x.name);
     });
-    (d.fixed||[]).forEach(x=>{
-      if (!x || !x.name || !x.amount || (config.fixed||[]).some(y=>y.name.toLowerCase()===x.name.toLowerCase())) return;
+    (Array.isArray(d.fixed)?d.fixed:[]).forEach(x=>{
+      if (!x || typeof x.name!=="string" || !x.amount || (config.fixed||[]).some(y=>y.name.toLowerCase()===x.name.toLowerCase())) return;
       const cat = config.cats.some(c=>c.id===x.cat) ? x.cat : (config.cats.find(c=>c.id==="cuentas")||config.cats[0]||{}).id;
       config.fixed = [...(config.fixed||[]), Object.assign({id:uid(), pay:"debito", from:mkey(todayISO())}, x, {cat})]; done.push(x.name);
     });
     if ((d.fixed||[]).length) saveConfig();
     if (d.cardStmt && d.cardStmt.date){ const cur = LS.get("cardStmt"); if (!cur || cur.date < d.cardStmt.date){ LS.set("cardStmt", Object.assign({paid:false}, d.cardStmt)); setCardBudget(d.cardStmt.total); done.push("estado de cuenta de la tarjeta"); } }
     saveWealth();
-    setTimeout(()=>{ setSync(done.length ? `Listo, agregué: ${done.join(", ")}. Revísalo en Presupuesto y Patrimonio.` : "Esos datos ya estaban en la app."); setTimeout(()=>setSync(""),10000); }, 300);
+    setSync(done.length ? `Listo, agregué: ${done.join(", ")}. Revísalo en Presupuesto y Patrimonio.` : "Esos datos ya estaban en la app."); setTimeout(()=>setSync(""),10000);
     try{ syncDebtCat(); renderWealth(); render(); renderBudget(); }catch(e){}
-  }catch(e){ setTimeout(()=>setSync("No pude leer ese enlace de importación."), 300); }
-  return true;
+  }catch(e){ setSync("No pude leer ese enlace de importación."); }
 }
-(()=>{
-  if (!importFrom(location.hash)) return;
-  history.replaceState(null, "", location.pathname + location.search);
-})();
 (()=>{ // limpieza única de movimientos que no son gasto, traídos con versiones anteriores
   if (LS.get("cleanV")===1) return;
   const bad = x => (x.src==="cartola" && SKIP_RE.test(x.note||"")) || (x.src==="gmail" && /entre mis cuentas|rechazad/i.test(x.note||""));
@@ -2244,6 +2271,7 @@ try{ applyBank(); }catch(e){}
   let away = 0;
   document.addEventListener("visibilitychange", ()=>{ if (document.hidden) away = Date.now(); else if (away && Date.now()-away > 5*60*1000) lockNow(); });
 })();
+(()=>{ const h = location.hash; if (!/importar=/.test(h)) return; history.replaceState(null, "", location.pathname + location.search); importFrom(h); })();
 applyFixed();
 items = loadMonthLocal(viewMonth);
 render();
